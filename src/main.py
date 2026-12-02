@@ -28,7 +28,7 @@ from src.domain.exceptions import (
     UserAlreadyExistsError,
 )
 from src.logger import config_logger
-from src.monitoring import configure_sentry
+from src.monitoring import configure_sentry, record_http_request_metrics
 from src.service.api_service import APIService
 from src.service.auth_service import AuthService
 from src.service.device_auth_service import DeviceAuthService
@@ -139,6 +139,7 @@ async def health(uow: UnitOfWork = Depends(get_uow)) -> JSONResponse:
 
 def create_app(lifespan=None) -> FastAPI:
     app = FastAPI(title="dutyy-api", lifespan=lifespan)
+    app.middleware("http")(record_http_request_metrics)
 
     app.add_exception_handler(
         DomainValidationError, domain_validation_exception_handler
