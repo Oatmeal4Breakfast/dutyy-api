@@ -8,7 +8,7 @@ The existing in-memory event bus remains the execution path.
 
 Event names are explicit snake-case strings, not Python import paths.
 `schema_version` describes the JSON format; it is unrelated to the encryption
-key version that will be introduced separately.
+key version described in [outbox-encryption.md](outbox-encryption.md).
 
 Current durable subscriptions:
 
@@ -45,8 +45,9 @@ This first step does not change email delivery or token-validity behavior.
 ## Sensitive data
 
 Serialized bytes contain personal data and bearer tokens. Never log them or
-persist them unencrypted. The next implementation step adds payload encryption;
-these codecs are not authorization to write plaintext outbox records.
+persist them unencrypted. The encryption component is documented in
+[outbox-encryption.md](outbox-encryption.md); these codecs are not authorization
+to write plaintext outbox records.
 
 Contract exceptions contain sanitized descriptions rather than payload values.
 Callers must not log raw decoder/validation errors or payload objects.

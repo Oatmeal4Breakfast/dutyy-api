@@ -1,10 +1,13 @@
+import base64
+import binascii
+import json
 import secrets
 from datetime import timedelta
 from enum import StrEnum, auto
 from functools import lru_cache
 from urllib.parse import quote_plus
 
-from pydantic import AnyHttpUrl, Field, model_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -105,6 +108,61 @@ class WebSessionConfig(BaseSettings):
         return self
 
 
+class OutboxEncryptionConfig(BaseSettings):
+    """Loaded only when outbox encryption is explicitly requested."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        case_sensitive=False,
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+        frozen=True,
+    )
+
+    outbox_active_key_version: str = Field(min_length=1)
+    # Keep the entire JSON document secret, including in model_dump/json output.
+    outbox_encryption_keys: SecretStr = Field(repr=False)
+
+    def decoded_keys(self) -> dict[str, bytes]:
+        """Return key material for the cipher only; never log this result."""
+
+        def unique_object(pairs):
+            result = {}
+            for version, value in pairs:
+                if version in result:
+                    raise ValueError
+                result[version] = value
+            return result
+
+        try:
+            encoded = json.loads(
+                self.outbox_encryption_keys.get_secret_value(),
+                object_pairs_hook=unique_object,
+            )
+            if not isinstance(encoded, dict) or not encoded:
+                raise ValueError
+            keys = {}
+            for version, value in encoded.items():
+                if not version or not isinstance(value, str):
+                    raise ValueError
+                key = base64.b64decode(value, validate=True)
+                if len(key) != 32:
+                    raise ValueError
+                keys[version] = key
+            return keys
+        except ValueError, TypeError, binascii.Error:
+            raise ValueError(
+                "Outbox keyring must contain base64-encoded 32-byte keys"
+            ) from None
+
+    @model_validator(mode="after")
+    def _validate_keyring(self) -> "OutboxEncryptionConfig":
+        if self.outbox_active_key_version not in self.decoded_keys():
+            raise ValueError("Outbox active key version is absent from the keyring")
+        return self
+
+
 @lru_cache
 def get_config() -> Config:
     return Config()
@@ -133,3 +191,8 @@ def get_device_auth_config() -> DeviceAuthConfig:
 @lru_cache
 def get_web_session_config() -> WebSessionConfig:
     return WebSessionConfig()
+
+
+@lru_cache
+def get_outbox_encryption_config() -> OutboxEncryptionConfig:
+    return OutboxEncryptionConfig()
