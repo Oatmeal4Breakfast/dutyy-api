@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pwdlib import PasswordHash
 
-from src.domain.events import PasswordTokenCreated, UserCreated
+from src.domain.events import PasswordResetRequested, PasswordTokenCreated, UserCreated
 from src.domain.exceptions import DomainValidationError
 from src.domain.session import WebSession
 from src.domain.token import PasswordSetToken
@@ -36,6 +36,30 @@ class TestAuthService:
         await auth_service.handle_user_created(event)
 
         fake_handler.assert_called_once()
+        published = fake_handler.call_args.args[0]
+        token = await PasswordSetTokenRepo(session).get_by_hash(
+            PasswordSetToken.hash_token(published.raw_token)
+        )
+        assert token is not None
+        assert published.token_id == token.id
+
+    async def test_password_reset_event_identifies_issued_token(
+        self, session, event_bus, user
+    ):
+        fake_handler = AsyncMock()
+        event_bus.subscribe(PasswordResetRequested, fake_handler)
+        auth_service = make_auth_service(session, event_bus)
+
+        await auth_service.handle_password_reset(user.email)
+
+        fake_handler.assert_called_once()
+        published = fake_handler.call_args.args[0]
+        token = await PasswordSetTokenRepo(session).get_by_hash(
+            PasswordSetToken.hash_token(published.raw_token)
+        )
+        assert token is not None
+        assert published.token_id == token.id
+        assert published.user_id == token.user_id
 
     async def test_set_password_hashes_and_consumes_token(
         self, session, event_bus, user

@@ -90,6 +90,7 @@ class PasswordTokenCreated(Event):
     user_email: str
     first_name: str
     raw_token: str
+    token_id: UUID
 
 
 @dataclass(frozen=True)
@@ -98,3 +99,4 @@ class PasswordResetRequested(Event):
     user_email: str
     first_name: str
     raw_token: str
+    token_id: UUID

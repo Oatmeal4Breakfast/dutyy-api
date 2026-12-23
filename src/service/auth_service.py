@@ -162,6 +162,7 @@ class AuthService:
                     first_name=user.first_name,
                     user_email=user.email,
                     raw_token=raw_token,
+                    token_id=token.id,
                 )
             )
             logger.info(event="user_password_hash_created", user_id=str(user.id))
@@ -198,6 +199,7 @@ class AuthService:
                     user_email=user.email,
                     first_name=user.first_name,
                     raw_token=raw_token,
+                    token_id=token.id,
                 )
             )
             logger.info(event="user_password_reset_token_created", user_id=str(user.id))
