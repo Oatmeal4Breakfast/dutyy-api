@@ -8,6 +8,7 @@ from src.domain.project import Project
 from src.domain.session import WebSession
 from src.domain.token import PasswordSetToken
 from src.domain.user import User
+from src.outbox.models import OutboxDelivery, OutboxEvent
 
 metadata = Base.metadata
 
@@ -15,6 +16,8 @@ MAPPED_ENTITIES = (
     APIKey,
     DeviceCode,
     Dutyy,
+    OutboxDelivery,
+    OutboxEvent,
     PasswordSetToken,
     Project,
     User,
