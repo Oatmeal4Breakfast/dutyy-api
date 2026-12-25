@@ -86,6 +86,11 @@ class OutboxDelivery(Base):
             " OR (status <> 'done' AND completed_at IS NULL)",
             name="ck_outbox_delivery_completion",
         ),
+        CheckConstraint(
+            "(status = 'dead' AND dead_at IS NOT NULL)"
+            " OR (status <> 'dead' AND dead_at IS NULL)",
+            name="ck_outbox_delivery_dead_at",
+        ),
         Index(
             "ix_outbox_pending",
             "available_at",
@@ -128,6 +133,9 @@ class OutboxDelivery(Base):
     )
     claim_token: Mapped[UUID | None] = mapped_column(nullable=True, default=None)
     completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    dead_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, default=None
     )
     error_code: Mapped[str | None] = mapped_column(String, nullable=True, default=None)

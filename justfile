@@ -15,9 +15,9 @@ setup:
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    docker compose -f docker-compose.test.yml down --remove-orphans
-    docker compose -f docker-compose.test.yml up -d --wait
-    trap 'docker compose -f docker-compose.test.yml down' EXIT
+    docker compose -p dutyy-api-tests -f docker-compose.test.yml down --remove-orphans
+    docker compose -p dutyy-api-tests -f docker-compose.test.yml up -d --wait
+    trap 'docker compose -p dutyy-api-tests -f docker-compose.test.yml down' EXIT
     uv run pytest {{args}}
 
 dev:
@@ -29,8 +29,13 @@ dev-build:
 dev-down:
   docker compose -f docker-compose.dev.yml down
 
-migrate message:
-  docker compose -f docker-compose.dev.yml up -d --wait
+# Apply existing revisions without generating a new migration.
+migrate-up:
+  docker compose -f docker-compose.dev.yml up -d --wait db
+  uv run alembic upgrade head
+
+# Autogenerate only after the database has reached the current revision.
+migrate message: migrate-up
   uv run alembic revision --autogenerate -m "{{message}}"
   uv run alembic upgrade head
 

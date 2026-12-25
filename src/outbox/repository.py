@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import and_, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.outbox.encryption import EncryptedPayload, EventMetadata
 from src.outbox.models import OutboxDelivery, OutboxEvent
+from src.outbox.retention import PayloadRetentionPolicy
 from src.outbox.states import DeliveryErrorCode, DeliveryStatus, PayloadState
 
 
@@ -42,6 +43,13 @@ class OutboxRepo:
             return _aware(now)
         result = await self._session.execute(select(func.clock_timestamp()))
         return result.scalar_one()
+
+    async def _require_read_committed(self) -> None:
+        # Purge rechecks eligibility after taking parent locks. A repeatable-read
+        # snapshot could still see DEAD work that a concurrent replay requeued.
+        connection = await self._session.connection()
+        if await connection.get_isolation_level() != "READ COMMITTED":
+            raise ValueError("Outbox purge/replay require READ COMMITTED isolation")
 
     async def add(
         self,
@@ -200,6 +208,7 @@ class OutboxRepo:
             error_code=error_code.value,
             lease_until=None,
             claim_token=None,
+            dead_at=now if retry_at is None else None,
         )
         if retry_at is not None:
             values["available_at"] = _aware(retry_at)
@@ -236,5 +245,115 @@ class OutboxRepo:
                 error_code=DeliveryErrorCode.LEASE_EXPIRED.value,
             )
             .returning(OutboxDelivery.id)
+        )
+        return len(result.all())
+
+    async def replay(self, delivery_id: UUID, *, now: datetime | None = None) -> bool:
+        """Requeue DEAD work only while its payload exists; caller commits.
+
+        Parent-first lock order serializes replay with purge. No effects are
+        repeated here; completed siblings and delivery identity are unchanged.
+        """
+        await self._require_read_committed()
+        event_id = await self._session.scalar(
+            select(OutboxDelivery.event_id).where(OutboxDelivery.id == delivery_id)
+        )
+        if event_id is None:
+            return False
+        state = await self._session.scalar(
+            select(OutboxEvent.payload_state)
+            .where(OutboxEvent.event_id == event_id)
+            .with_for_update()
+        )
+        if state != PayloadState.AVAILABLE:
+            return False
+        # Take the timestamp after acquiring the potentially contended lock.
+        now = await self._now(now)
+        result = await self._session.execute(
+            update(OutboxDelivery)
+            .where(
+                OutboxDelivery.id == delivery_id,
+                OutboxDelivery.status == DeliveryStatus.DEAD,
+            )
+            .values(
+                status=DeliveryStatus.PENDING,
+                available_at=now,
+                dead_at=None,
+            )
+            .returning(OutboxDelivery.id)
+        )
+        return result.scalar_one_or_none() is not None
+
+    @staticmethod
+    def _purge_eligible(dead_before: datetime):
+        has_deliveries = (
+            select(OutboxDelivery.id)
+            .where(OutboxDelivery.event_id == OutboxEvent.event_id)
+            .exists()
+        )
+        blocked = (
+            select(OutboxDelivery.id)
+            .where(
+                OutboxDelivery.event_id == OutboxEvent.event_id,
+                or_(
+                    OutboxDelivery.status.not_in(
+                        (DeliveryStatus.DONE, DeliveryStatus.DEAD)
+                    ),
+                    and_(
+                        OutboxDelivery.status == DeliveryStatus.DEAD,
+                        or_(
+                            OutboxDelivery.dead_at.is_(None),
+                            OutboxDelivery.dead_at > dead_before,
+                        ),
+                    ),
+                ),
+            )
+            .exists()
+        )
+        return and_(
+            OutboxEvent.payload_state == PayloadState.AVAILABLE,
+            has_deliveries,
+            ~blocked,
+        )
+
+    async def purge_payloads(
+        self,
+        limit: int,
+        policy: PayloadRetentionPolicy,
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        """Erase bounded eligible payloads, not event/delivery history.
+
+        All DONE: eligible immediately. Otherwise every delivery must be terminal
+        and every DEAD recovery window must have expired. Lock parents first,
+        skip contended events, and recheck eligibility in a fresh statement.
+        """
+        if limit < 1:
+            raise ValueError("Purge limit must be positive")
+        await self._require_read_committed()
+        now = await self._now(now)
+        eligible = self._purge_eligible(policy.dead_before(now))
+        event_ids = (
+            await self._session.scalars(
+                select(OutboxEvent.event_id)
+                .where(eligible)
+                .order_by(OutboxEvent.occurred_at, OutboxEvent.event_id)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+        if not event_ids:
+            return 0
+        result = await self._session.execute(
+            update(OutboxEvent)
+            .where(OutboxEvent.event_id.in_(event_ids), eligible)
+            .values(
+                payload_state=PayloadState.PURGED,
+                ciphertext=None,
+                nonce=None,
+                payload_purged_at=now,
+            )
+            .returning(OutboxEvent.event_id)
         )
         return len(result.all())

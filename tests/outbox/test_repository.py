@@ -1,48 +1,20 @@
 import asyncio
-import base64
-import json
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
 
-from src.config import OutboxEncryptionConfig
-from src.outbox.encryption import AESGCMPayloadCipher, EventMetadata
 from src.outbox.models import OutboxDelivery, OutboxEvent
 from src.outbox.repository import OutboxRepo
+from src.outbox.retention import PayloadRetentionPolicy
 from src.outbox.states import DeliveryErrorCode, DeliveryStatus, PayloadState
-from tests.conftest import TEST_DB_URI, make_user
+from tests.conftest import make_user
+from tests.outbox.conftest import LEASE, NOW, seed
 
 pytestmark = pytest.mark.integration
-NOW = datetime(2026, 12, 23, tzinfo=UTC)
-LEASE = timedelta(seconds=30)
-
-
-@pytest.fixture
-def envelope():
-    metadata = EventMetadata(uuid4(), "user_created", 1, NOW)
-    key = base64.b64encode(AESGCM.generate_key(bit_length=256)).decode()
-    cipher = AESGCMPayloadCipher(
-        OutboxEncryptionConfig(
-            _env_file=None,
-            outbox_active_key_version="v1",
-            outbox_encryption_keys=json.dumps({"v1": key}),
-        )
-    )
-    return metadata, cipher.encrypt(b'{"private":"payload"}', metadata)
-
-
-async def seed(session, envelope, handlers=("first",), available_at=NOW):
-    metadata, payload = envelope
-    await OutboxRepo(session).add(
-        metadata, payload, handlers, available_at=available_at
-    )
 
 
 async def row_for(session, event_id):
@@ -80,6 +52,7 @@ async def test_declarative_models_round_trip(session, envelope):
     assert delivery.status is DeliveryStatus.PENDING
     assert delivery.attempts == 0
     assert delivery.claim_token is None
+    assert delivery.dead_at is None
     delivery_id = delivery.id
     session.add(delivery)
     await session.flush()
@@ -213,17 +186,8 @@ async def test_payload_can_be_erased_without_deleting_delivery_history(
     repo = OutboxRepo(session)
     delivery = (await repo.claim(1, LEASE, now=NOW))[0]
     assert await repo.acknowledge(delivery.id, delivery.claim_token, now=NOW)
-    # Exercise schema capability only. Guarded purge policy arrives in Chunk B.
-    await session.execute(
-        update(OutboxEvent)
-        .where(OutboxEvent.event_id == envelope[0].event_id)
-        .values(
-            payload_state=PayloadState.PURGED,
-            ciphertext=None,
-            nonce=None,
-            payload_purged_at=NOW,
-        )
-    )
+    policy = PayloadRetentionPolicy(dead_retention=timedelta(days=1))
+    assert await repo.purge_payloads(1, policy, now=NOW) == 1
     session.expunge_all()
     event = await session.get(OutboxEvent, envelope[0].event_id)
     history = await session.get(OutboxDelivery, delivery.id)
@@ -336,6 +300,7 @@ async def test_retry_then_terminal_failure(session, envelope):
     )
     row = await row_for(session, envelope[0].event_id)
     assert row.status is DeliveryStatus.DEAD
+    assert row.dead_at == retry_at
     assert row.error_code == "invalid_payload"
     assert await repo.claim(1, LEASE, now=retry_at + LEASE) == []
 
@@ -393,6 +358,8 @@ async def test_failed_sibling_does_not_rerun_successful_delivery(session, envelo
         {"attempts": -1},
         {"status": DeliveryStatus.PROCESSING},  # Requires a lease/token.
         {"status": DeliveryStatus.DONE},  # Requires a completion timestamp.
+        {"status": DeliveryStatus.DEAD},  # Requires a death timestamp.
+        {"dead_at": NOW},  # Pending cannot have a death timestamp.
         {"claim_token": uuid4()},  # Pending cannot have a claim.
     ],
 )
@@ -430,24 +397,6 @@ async def test_unsafe_error_messages_are_rejected(session):
 async def test_invalid_recovery_limit_fails(session):
     with pytest.raises(ValueError, match="positive"):
         await OutboxRepo(session).recover_expired(0)
-
-
-@pytest.fixture
-async def committed_store(setup_tables, envelope):
-    # Independent real transactions are necessary to exercise SKIP LOCKED;
-    # savepoint-backed session fixtures cannot do that.
-    engine = create_async_engine(TEST_DB_URI, poolclass=NullPool)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with factory.begin() as session:
-            await seed(session, envelope, ("first", "second"))
-        yield factory
-    finally:
-        async with factory.begin() as session:
-            await session.execute(
-                delete(OutboxEvent).where(OutboxEvent.event_id == envelope[0].event_id)
-            )
-        await engine.dispose()
 
 
 async def test_competing_workers_skip_locked_claims(committed_store):

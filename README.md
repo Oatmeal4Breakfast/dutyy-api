@@ -58,12 +58,22 @@ just dev             # Start the existing development containers
 just dev-build       # Build and start the development containers
 just dev-down        # Stop the development containers
 just lint            # Format and lint the codebase
-just migrate "name" # Generate and apply a migration
+just migrate-up      # Apply existing migrations
+just migrate "name"  # Apply pending migrations, then generate and apply a new one
 ```
+
+Use `just migrate-up` after pulling changes that already include migration files;
+use `just migrate "name"` when changing models and creating a new migration.
+Both recipes start only the database so migrations run before the API starts.
+The dev migration container mounts the current `src/` and `alembic/` directories,
+like the API container, so an older image can still resolve newer revisions.
+Rebuild images with `just dev-build` when dependencies or the Dockerfile change.
 
 ## Tests
 
-`just test` starts the test database, runs pytest, and removes the database container afterward:
+`just test` starts the test database, runs pytest, and removes the database
+container afterward. It uses the separate `dutyy-api-tests` Compose project so
+test teardown cannot remove the dev API or database containers:
 
 ```bash
 just test
